@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Poker GTO Trainer</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #080f0a; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback } = React;
+
+async function callClaude(sys, msg, tok = 1300) {
+  let rawText = "", status = 0;
+  try {
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: tok,
+        messages: [{ role: "user", content: sys + "\n\n" + msg }],
+      }),
+    });
+    status = r.status;
+    rawText = await r.text();
+    if (!r.ok) throw new Error("HTTP " + status + ": " + rawText.slice(0,250));
+  } catch(e) {
+    if (String(e.message).startsWith("HTTP")) throw e;
+    throw new Error("Fetch error: " + e.message);
+  }
+  let d;
+  try { d = JSON.parse(rawText); }
+  catch(_) { throw new Error("Respuesta invalida (" + status + "): " + rawText.slice(0,200)); }
+  const text = d.content && d.content[0] && d.content[0].text;
+  if (!text) throw new Error("Sin contenido. Claves: " + Object.keys(d).join(", "));
+  const cleaned = text.replace(/```json\s*/g,"").replace(/```\s*/g,"").trim();
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error("Sin JSON en respuesta: " + cleaned.slice(0,120));
+  return match[0];
+}
+
+const RANKS = ["A","K","Q","J","T","9","8","7","6","5","4","3","2"];
+const SUIT_SYM = { h:"♥", d:"♦", c:"♣", s:"♠" };
+const GRADE_COL = { "A+":"#4caf7d",A:"#4caf7d","B+":"#8bc34a",B:"#8bc34a","C+":"#c9a84c",C:"#c9a84c",D:"#f97316",F:"#e74c3c" };
+
+function handStr(row, col) {
+  if (row===col) return RANKS[row]+RANKS[row];
+  if (row<col) return RANKS[row]+RANKS[col]+"s";
+  return RANKS[col]+RANKS[row]+"o";
+}
+function combos(h) { return h.length===2?6:h.endsWith("s")?4:12; }
+function rfiColor(f) {
+  if (!f||f<=0) return "#0d1a10";
+  if (f>=90) return "#14532d"; if (f>=70) return "#166634";
+  if (f>=50) return "#365314"; if (f>=30) return "#713f12";
+  if (f>=10) return "#7c2d12"; return "#3d1a0a";
+}
+function bbColor(c=0,r=0) {
+  if (r>=70) return "#14532d"; if (r>=35) return "#1a6340";
+  if (r>=10) return "#1c5245"; if (c>=70) return "#1e3a6e";
+  if (c>=40) return "#1e3058"; if (c>=10) return "#1a2748";
+  return "#0d1a10";
+}
+
+const RFI = {
+  UTG:{AA:100,KK:100,QQ:100,JJ:100,TT:100,"99":100,"88":100,"77":80,"66":50,"55":25,AKs:100,AQs:100,AJs:100,ATs:100,A9s:80,A8s:55,A7s:35,A5s:75,A4s:45,A3s:20,A2s:15,KQs:100,KJs:100,KTs:85,K9s:50,K8s:20,QJs:100,QTs:100,Q9s:50,JTs:100,J9s:70,J8s:20,T9s:95,T8s:40,"98s":70,"97s":15,"87s":45,"76s":20,AKo:100,AQo:100,AJo:100,ATo:65,A9o:10,KQo:100,KJo:65,KTo:15,QJo:40,JTo:15},
+  HJ:{AA:100,KK:100,QQ:100,JJ:100,TT:100,"99":100,"88":100,"77":100,"66":75,"55":55,"44":20,AKs:100,AQs:100,AJs:100,ATs:100,A9s:100,A8s:80,A7s:60,A6s:45,A5s:90,A4s:70,A3s:45,A2s:40,KQs:100,KJs:100,KTs:100,K9s:70,K8s:40,K7s:15,QJs:100,QTs:100,Q9s:75,Q8s:25,JTs:100,J9s:90,J8s:40,J7s:10,T9s:100,T8s:65,T7s:25,"98s":90,"97s":45,"96s":10,"87s":70,"86s":20,"76s":50,"75s":10,"65s":30,"54s":15,AKo:100,AQo:100,AJo:100,ATo:85,A9o:30,A8o:5,KQo:100,KJo:85,KTo:40,K9o:5,QJo:70,QTo:20,JTo:40,J9o:5,T9o:10},
+  CO:{AA:100,KK:100,QQ:100,JJ:100,TT:100,"99":100,"88":100,"77":100,"66":100,"55":85,"44":60,"33":30,"22":15,AKs:100,AQs:100,AJs:100,ATs:100,A9s:100,A8s:100,A7s:85,A6s:75,A5s:100,A4s:90,A3s:70,A2s:65,KQs:100,KJs:100,KTs:100,K9s:90,K8s:65,K7s:40,K6s:20,K5s:10,QJs:100,QTs:100,Q9s:90,Q8s:55,Q7s:25,JTs:100,J9s:100,J8s:65,J7s:30,J6s:5,T9s:100,T8s:90,T7s:45,T6s:15,"98s":100,"97s":70,"96s":30,"95s":5,"87s":90,"86s":45,"85s":15,"76s":80,"75s":30,"65s":65,"64s":20,"54s":50,"53s":10,"43s":20,AKo:100,AQo:100,AJo:100,ATo:100,A9o:65,A8o:25,A7o:5,KQo:100,KJo:100,KTo:70,K9o:25,K8o:5,QJo:90,QTo:50,Q9o:15,JTo:70,J9o:25,J8o:5,T9o:40,T8o:5,"98o":15,"87o":5},
+  BTN:{AA:100,KK:100,QQ:100,JJ:100,TT:100,"99":100,"88":100,"77":100,"66":100,"55":100,"44":100,"33":100,"22":100,AKs:100,AQs:100,AJs:100,ATs:100,A9s:100,A8s:100,A7s:100,A6s:100,A5s:100,A4s:100,A3s:100,A2s:100,KQs:100,KJs:100,KTs:100,K9s:100,K8s:100,K7s:85,K6s:70,K5s:55,K4s:40,K3s:30,K2s:20,QJs:100,QTs:100,Q9s:100,Q8s:85,Q7s:65,Q6s:45,Q5s:25,Q4s:10,JTs:100,J9s:100,J8s:90,J7s:65,J6s:40,J5s:15,T9s:100,T8s:100,T7s:80,T6s:50,T5s:20,"98s":100,"97s":90,"96s":65,"95s":30,"87s":100,"86s":80,"85s":50,"84s":20,"76s":95,"75s":65,"74s":35,"65s":85,"64s":50,"54s":80,"53s":40,"43s":55,"42s":20,"32s":30,AKo:100,AQo:100,AJo:100,ATo:100,A9o:90,A8o:70,A7o:50,A6o:30,A5o:20,A4o:10,A3o:5,KQo:100,KJo:100,KTo:90,K9o:65,K8o:35,K7o:15,K6o:5,QJo:100,QTo:85,Q9o:55,Q8o:25,JTo:90,J9o:65,J8o:30,J7o:10,T9o:75,T8o:45,T7o:15,"98o":50,"97o":25,"87o":30,"86o":10,"76o":15,"65o":10},
+  SB:{AA:100,KK:100,QQ:100,JJ:100,TT:100,"99":100,"88":100,"77":100,"66":100,"55":95,"44":85,"33":65,"22":50,AKs:100,AQs:100,AJs:100,ATs:100,A9s:100,A8s:100,A7s:100,A6s:95,A5s:100,A4s:100,A3s:90,A2s:85,KQs:100,KJs:100,KTs:100,K9s:100,K8s:90,K7s:75,K6s:60,K5s:45,K4s:30,K3s:20,K2s:15,QJs:100,QTs:100,Q9s:100,Q8s:80,Q7s:60,Q6s:40,Q5s:20,JTs:100,J9s:100,J8s:85,J7s:60,J6s:35,T9s:100,T8s:95,T7s:70,T6s:45,"98s":100,"97s":80,"96s":55,"87s":95,"86s":65,"85s":35,"76s":85,"75s":55,"65s":75,"64s":40,"54s":70,"53s":35,"43s":45,"32s":25,AKo:100,AQo:100,AJo:100,ATo:100,A9o:80,A8o:55,A7o:35,A6o:20,KQo:100,KJo:100,KTo:85,K9o:55,K8o:25,QJo:95,QTo:70,Q9o:45,JTo:85,J9o:55,J8o:25,T9o:65,T8o:35,"98o":45,"87o":25,"76o":15},
+};
+
+const BB_DEF = {
+  "vs BTN":{AA:{c:0,r:100},KK:{c:0,r:100},QQ:{c:10,r:90},JJ:{c:20,r:80},TT:{c:30,r:70},"99":{c:40,r:60},"88":{c:55,r:45},"77":{c:65,r:30},"66":{c:70,r:20},"55":{c:80,r:10},"44":{c:80,r:5},"33":{c:70,r:0},"22":{c:65,r:0},AKs:{c:20,r:80},AQs:{c:30,r:70},AJs:{c:50,r:50},ATs:{c:60,r:40},A9s:{c:70,r:20},A8s:{c:75,r:15},A7s:{c:70,r:10},A6s:{c:65,r:10},A5s:{c:60,r:30},A4s:{c:60,r:20},A3s:{c:55,r:15},A2s:{c:55,r:10},KQs:{c:40,r:60},KJs:{c:55,r:45},KTs:{c:65,r:35},K9s:{c:70,r:20},K8s:{c:70,r:10},K7s:{c:65,r:5},K6s:{c:60,r:5},K5s:{c:55,r:5},K4s:{c:50,r:0},K3s:{c:45,r:0},K2s:{c:40,r:0},QJs:{c:65,r:35},QTs:{c:70,r:25},Q9s:{c:75,r:15},Q8s:{c:70,r:5},Q7s:{c:60,r:0},Q6s:{c:55,r:0},Q5s:{c:45,r:0},Q4s:{c:35,r:0},JTs:{c:70,r:30},J9s:{c:75,r:20},J8s:{c:70,r:10},J7s:{c:60,r:0},J6s:{c:50,r:0},T9s:{c:75,r:20},T8s:{c:75,r:10},T7s:{c:65,r:0},T6s:{c:55,r:0},"98s":{c:80,r:15},"97s":{c:70,r:5},"96s":{c:60,r:0},"87s":{c:75,r:10},"86s":{c:65,r:0},"85s":{c:50,r:0},"76s":{c:70,r:5},"75s":{c:60,r:0},"65s":{c:65,r:0},"64s":{c:55,r:0},"54s":{c:60,r:0},"53s":{c:50,r:0},"43s":{c:45,r:0},"32s":{c:30,r:0},AKo:{c:30,r:70},AQo:{c:40,r:60},AJo:{c:55,r:45},ATo:{c:65,r:35},A9o:{c:70,r:20},A8o:{c:65,r:10},A7o:{c:60,r:5},A6o:{c:55,r:5},A5o:{c:50,r:10},A4o:{c:45,r:5},A3o:{c:40,r:5},A2o:{c:35,r:5},KQo:{c:55,r:45},KJo:{c:65,r:35},KTo:{c:70,r:20},K9o:{c:65,r:5},K8o:{c:55,r:0},K7o:{c:50,r:0},K6o:{c:40,r:0},K5o:{c:35,r:0},K4o:{c:25,r:0},QJo:{c:70,r:20},QTo:{c:70,r:10},Q9o:{c:65,r:0},Q8o:{c:55,r:0},Q7o:{c:45,r:0},JTo:{c:70,r:15},J9o:{c:65,r:5},J8o:{c:55,r:0},J7o:{c:45,r:0},T9o:{c:70,r:5},T8o:{c:60,r:0},T7o:{c:50,r:0},"98o":{c:60,r:0},"97o":{c:50,r:0},"87o":{c:55,r:0},"86o":{c:40,r:0},"76o":{c:50,r:0},"65o":{c:40,r:0},"54o":{c:30,r:0}},
+  "vs CO":{AA:{c:0,r:100},KK:{c:0,r:100},QQ:{c:15,r:85},JJ:{c:25,r:75},TT:{c:35,r:65},"99":{c:50,r:50},"88":{c:60,r:40},"77":{c:65,r:30},"66":{c:70,r:20},"55":{c:75,r:10},"44":{c:70,r:0},"33":{c:60,r:0},"22":{c:55,r:0},AKs:{c:20,r:80},AQs:{c:35,r:65},AJs:{c:50,r:50},ATs:{c:60,r:40},A9s:{c:70,r:15},A8s:{c:70,r:10},A7s:{c:65,r:10},A6s:{c:60,r:10},A5s:{c:55,r:30},A4s:{c:55,r:15},A3s:{c:50,r:10},A2s:{c:50,r:5},KQs:{c:45,r:55},KJs:{c:60,r:40},KTs:{c:65,r:30},K9s:{c:65,r:15},K8s:{c:65,r:5},K7s:{c:60,r:0},K6s:{c:55,r:0},K5s:{c:45,r:0},K4s:{c:35,r:0},K3s:{c:30,r:0},K2s:{c:25,r:0},QJs:{c:65,r:30},QTs:{c:70,r:20},Q9s:{c:70,r:10},Q8s:{c:65,r:0},Q7s:{c:55,r:0},Q6s:{c:45,r:0},JTs:{c:70,r:25},J9s:{c:75,r:15},J8s:{c:65,r:5},J7s:{c:55,r:0},T9s:{c:75,r:15},T8s:{c:70,r:5},T7s:{c:60,r:0},"98s":{c:75,r:10},"97s":{c:65,r:0},"96s":{c:55,r:0},"87s":{c:70,r:5},"86s":{c:60,r:0},"85s":{c:45,r:0},"76s":{c:65,r:0},"75s":{c:55,r:0},"65s":{c:60,r:0},"54s":{c:55,r:0},"53s":{c:40,r:0},"43s":{c:35,r:0},AKo:{c:30,r:70},AQo:{c:45,r:55},AJo:{c:55,r:45},ATo:{c:65,r:30},A9o:{c:65,r:15},A8o:{c:60,r:5},A7o:{c:55,r:5},A6o:{c:50,r:0},A5o:{c:45,r:5},A4o:{c:40,r:0},A3o:{c:35,r:0},A2o:{c:30,r:0},KQo:{c:55,r:40},KJo:{c:65,r:30},KTo:{c:70,r:15},K9o:{c:60,r:0},K8o:{c:50,r:0},K7o:{c:40,r:0},QJo:{c:70,r:15},QTo:{c:65,r:5},Q9o:{c:60,r:0},Q8o:{c:50,r:0},JTo:{c:70,r:10},J9o:{c:60,r:0},J8o:{c:50,r:0},T9o:{c:65,r:0},T8o:{c:55,r:0},"98o":{c:55,r:0},"97o":{c:45,r:0},"87o":{c:50,r:0},"76o":{c:40,r:0}},
+};
+
+// ── UI ATOMS ──────────────────────────────────────────────────────────
+function PCard({ card, sz="md" }) {
+  const [w,h,fr,fs] = {sm:[36,50,10,13],md:[48,66,13,17],lg:[58,80,16,21]}[sz];
+  if (!card||card==="?") return <div style={{width:w,height:h,borderRadius:5,background:"linear-gradient(135deg,#1a3a6e,#2a5ab8)",border:"2px solid rgba(255,255,255,.15)",boxShadow:"0 2px 6px rgba(0,0,0,.5)",flexShrink:0}}/>;
+  const rank=card.slice(0,-1),suit=card.slice(-1).toLowerCase(),col=(suit==="h"||suit==="d")?"#b91c1c":"#111";
+  return <div style={{width:w,height:h,background:"#fff",borderRadius:5,border:"1px solid #ccc",padding:"3px 4px",display:"flex",flexDirection:"column",boxShadow:"0 2px 8px rgba(0,0,0,.45)",flexShrink:0}}><span style={{color:col,fontSize:fr,fontWeight:800,lineHeight:1,fontFamily:"monospace"}}>{rank}</span><span style={{color:col,fontSize:fs,lineHeight:1}}>{SUIT_SYM[suit]||suit}</span></div>;
+}
+function FBar({ action, pct }) {
+  const col=/fold/i.test(action)?"#e74c3c":/call|check/i.test(action)?"#4caf7d":"#c9a84c";
+  return <div style={{marginBottom:8}}><div style={{display:"flex",justifyContent:"space-between",fontSize:11,marginBottom:3,fontFamily:"monospace",color:"#8a9e8a"}}><span>{action}</span><span style={{color:col}}>{pct}%</span></div><div style={{height:4,background:"rgba(255,255,255,.07)",borderRadius:2,overflow:"hidden"}}><div style={{width:`${pct}%`,height:"100%",background:col,borderRadius:2,transition:"width .5s"}}/></div></div>;
+}
+function GBadge({ grade, size=56 }) {
+  const col=GRADE_COL[grade]||"#8a9e8a";
+  return <div style={{width:size,height:size,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",border:`2px solid ${col}`,background:`${col}18`,color:col,fontSize:size*.38,fontWeight:800,fontFamily:"monospace",flexShrink:0}}>{grade}</div>;
+}
+function Spin({ text="Analizando..." }) {
+  return <div style={{display:"flex",alignItems:"center",gap:10,color:"#8a9e8a",fontSize:12}}><div style={{width:15,height:15,border:"2px solid rgba(201,168,76,.2)",borderTopColor:"#c9a84c",borderRadius:"50%",animation:"spin .8s linear infinite"}}/>{text}</div>;
+}
+function ErrBox({ msg }) {
+  if (!msg) return null;
+  return <div style={{background:"rgba(231,76,60,.1)",border:"1px solid rgba(231,76,60,.3)",borderRadius:7,padding:"10px 14px",fontSize:12,color:"#e74c3c"}}>{msg}</div>;
+}
+
+// ── POKER TABLE ───────────────────────────────────────────────────────
+const POS_STYLE = {
+  BTN:{bottom:-44,left:"50%",transform:"translateX(-50%)"},SB:{bottom:-34,left:"14%"},BB:{bottom:-34,right:"14%"},
+  UTG:{top:-44,left:"22%"},HJ:{top:-44,left:"50%",transform:"translateX(-50%)"},CO:{top:-44,right:"22%"},
+};
+function PokerTable({ sc }) {
+  if (!sc) return null;
+  const board=sc.board||[],heroCards=sc.heroCards||["?","?"];
+  const street=board.length===0?"PREFLOP":board.length===3?"FLOP":board.length===4?"TURN":"RIVER";
+  const positions=[
+    sc.position&&{pos:sc.position,style:POS_STYLE[sc.position]||{bottom:-44,left:"50%"},hero:true,stack:Math.round(sc.heroStack||100)},
+    sc.villainPosition&&sc.villainPosition!==sc.position&&{pos:sc.villainPosition,style:POS_STYLE[sc.villainPosition]||{top:-44,right:"22%"},hero:false,stack:Math.round(sc.villainStack||100)},
+  ].filter(Boolean);
+  return (
+    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:18}}>
+      <div style={{width:500,height:260,background:"radial-gradient(ellipse at center,#1e8a50 0%,#0d5a30 55%,#094422 100%)",borderRadius:"130px",position:"relative",border:"10px solid #3d2b1f",boxShadow:"0 0 0 3px #5a3e2b,inset 0 0 50px rgba(0,0,0,.4),0 20px 50px rgba(0,0,0,.8)",display:"flex",alignItems:"center",justifyContent:"center"}}>
+        <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:7}}>
+          {board.length>0&&<div style={{display:"flex",gap:5}}>{board.map((c,i)=><PCard key={i} card={c} sz="sm"/>)}</div>}
+          <div style={{textAlign:"center"}}>
+            <div style={{fontSize:9,color:"rgba(240,234,214,.4)",letterSpacing:3,textTransform:"uppercase",fontFamily:"monospace"}}>{street}</div>
+            <div style={{fontSize:22,fontWeight:700,color:"#c9a84c",fontFamily:"monospace"}}>{sc.pot??"-"} BB</div>
+          </div>
+        </div>
+        {positions.map((p,i)=>(
+          <div key={i} style={{position:"absolute",...p.style,display:"flex",flexDirection:"column",alignItems:"center",gap:2}}>
+            <div style={{padding:"3px 10px",borderRadius:12,fontSize:10,fontWeight:700,letterSpacing:1,fontFamily:"monospace",background:p.hero?"rgba(201,168,76,.2)":"rgba(0,0,0,.65)",border:`1px solid ${p.hero?"#c9a84c":"rgba(255,255,255,.15)"}`,color:p.hero?"#c9a84c":"rgba(240,234,214,.7)"}}>{p.pos}{p.hero?" ★":""}</div>
+            <div style={{fontSize:9,color:"#8a9e8a",fontFamily:"monospace"}}>{p.stack} BB</div>
+          </div>
+        ))}
+      </div>
+      <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:7}}>
+        <div style={{fontSize:9,color:"rgba(240,234,214,.35)",letterSpacing:3,textTransform:"uppercase",fontFamily:"monospace"}}>TUS CARTAS</div>
+        <div style={{display:"flex",gap:10}}>{heroCards.map((c,i)=><PCard key={i} card={c} sz="lg"/>)}</div>
+      </div>
+    </div>
+  );
+}
+
+// ── TRAINING MODE ─────────────────────────────────────────────────────
+const SYS_SC=`You are a GTO poker trainer. Respond ONLY with valid JSON, zero markdown:
+{"position":"BTN","villainPosition":"BB","heroCards":["Ah","Kd"],"board":[],"street":"preflop","pot":1.5,"heroStack":98.5,"villainStack":98.5,"toCall":0,"lastAction":"Folded to Hero in BTN","scenario":"Descripción de la situación en español","availableActions":["Fold","Call","Raise 2.5BB","Raise 3BB"]}
+Cards: rank+suit (A K Q J T 9..2 + h d c s). No board for preflop. Vary positions/stacks/streets randomly.`;
+const SYS_EV=`You are a world-class GTO poker coach. Respond ONLY with valid JSON:
+{"grade":"A","verdict":"Una oración veredicto en español","explanation":"2-3 oraciones análisis GTO en español","gtoFrequencies":{"Action1":60,"Action2":40},"idealAction":"Jugada GTO ideal","keyInsight":"Lección más importante en español","evDiff":"+0.5 BB vs alternativa"}`;
+
+function TrainingMode() {
+  const [sc,setSc]=useState(null);
+  const [loading,setLoading]=useState(false);
+  const [evLoading,setEvLoading]=useState(false);
+  const [ev,setEv]=useState(null);
+  const [err,setErr]=useState(null);
+  const [stats,setStats]=useState({n:0,grades:{}});
+
+  const load=useCallback(async()=>{
+    setLoading(true);setErr(null);setEv(null);setSc(null);
+    try{const t=await callClaude(SYS_SC,"Generate a random varied Texas Hold'em training scenario. Mix preflop/postflop, different positions, stack depths, board textures. Respond ONLY with JSON.");setSc(JSON.parse(t));}
+    catch(e){setErr("Error generando escenario: "+e.message);}
+    finally{setLoading(false);}
+  },[]);
+
+  const act=useCallback(async(action)=>{
+    if(!sc||evLoading)return;
+    setEvLoading(true);setErr(null);
+    try{
+      const prompt=`Situación: ${sc.scenario}\nPos: ${sc.position} vs ${sc.villainPosition}\nCartas: ${sc.heroCards?.join(" ")}\nTablero: ${sc.board?.join(" ")||"Preflop"}\nBote: ${sc.pot} BB | Stack: ${sc.heroStack} BB\nAcciones: ${sc.availableActions?.join(", ")}\nElegida: ${action}`;
+      const t=await callClaude(SYS_EV,prompt);
+      const e=JSON.parse(t);
+      setEv({...e,playerAction:action});
+      setStats(s=>({n:s.n+1,grades:{...s.grades,[e.grade]:(s.grades[e.grade]||0)+1}}));
+    }catch(e){setErr("Error evaluando: "+e.message);}
+    finally{setEvLoading(false);}
+  },[sc,evLoading]);
+
+  const sidebar=(
+    <div style={{background:"#0b1a0e",borderLeft:"1px solid rgba(201,168,76,.18)",padding:"24px 20px",display:"flex",flexDirection:"column",gap:14,overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+      <div style={{fontFamily:"'Playfair Display',serif",fontSize:18,color:"#c9a84c",paddingBottom:13,borderBottom:"1px solid rgba(201,168,76,.18)"}}>Análisis GTO</div>
+      {stats.n>0&&<div style={{background:"rgba(0,0,0,.2)",borderRadius:8,padding:"10px 12px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:6}}>SESIÓN</div><div style={{display:"flex",gap:12,flexWrap:"wrap"}}><div><div style={{fontSize:9,color:"#8a9e8a",fontFamily:"monospace"}}>MANOS</div><div style={{fontSize:18,fontWeight:700,color:"#c9a84c",fontFamily:"monospace"}}>{stats.n}</div></div>{Object.entries(stats.grades).map(([g,n])=><div key={g}><div style={{fontSize:9,color:GRADE_COL[g]||"#8a9e8a",fontFamily:"monospace"}}>{g}</div><div style={{fontSize:18,fontWeight:700,color:GRADE_COL[g]||"#8a9e8a",fontFamily:"monospace"}}>{n}</div></div>)}</div></div>}
+      {!ev&&!evLoading&&<div style={{color:"#8a9e8a",fontSize:12,lineHeight:1.75,textAlign:"center",padding:"36px 8px"}}>Elige una acción para ver análisis detallado con frecuencias GTO y diferencias de EV.</div>}
+      {evLoading&&<Spin text="Calculando frecuencias GTO..."/>}
+      {ev&&(
+        <div style={{display:"flex",flexDirection:"column",gap:13}}>
+          <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:8,textAlign:"center"}}>
+            <GBadge grade={ev.grade} size={60}/>
+            <div style={{fontSize:13,fontWeight:700,color:"#f0ead6",lineHeight:1.5}}>{ev.verdict}</div>
+            <div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.75}}>{ev.explanation}</div>
+          </div>
+          {ev.gtoFrequencies&&<div style={{background:"rgba(0,0,0,.2)",borderRadius:8,padding:13}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:9}}>FRECUENCIAS GTO</div>{Object.entries(ev.gtoFrequencies).map(([a,p])=><FBar key={a} action={a} pct={p}/>)}</div>}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6}}>
+            <div style={{background:"rgba(231,76,60,.07)",border:"1px solid rgba(231,76,60,.22)",borderRadius:6,padding:"10px 12px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(231,76,60,.7)",fontFamily:"monospace",marginBottom:3}}>TU JUGADA</div><div style={{fontSize:11,fontWeight:700,color:"#f0ead6"}}>{ev.playerAction}</div></div>
+            <div style={{background:"rgba(76,175,125,.07)",border:"1px solid rgba(76,175,125,.22)",borderRadius:6,padding:"10px 12px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(76,175,125,.7)",fontFamily:"monospace",marginBottom:3}}>IDEAL GTO</div><div style={{fontSize:11,fontWeight:700,color:"#f0ead6"}}>{ev.idealAction}</div></div>
+          </div>
+          {ev.evDiff&&<div style={{background:"rgba(255,255,255,.03)",borderRadius:6,padding:"10px 12px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:3}}>DIFERENCIA EV</div><div style={{fontSize:13,fontWeight:700,color:"#c9a84c",fontFamily:"monospace"}}>{ev.evDiff}</div></div>}
+          {ev.keyInsight&&<div style={{background:"rgba(201,168,76,.05)",border:"1px solid rgba(201,168,76,.2)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(201,168,76,.6)",fontFamily:"monospace",marginBottom:4}}>LECCIÓN CLAVE</div><div style={{fontSize:11,color:"#f0ead6",lineHeight:1.75}}>{ev.keyInsight}</div></div>}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div style={{display:"grid",gridTemplateColumns:"1fr 330px",minHeight:"calc(100vh - 108px)"}}>
+      <div style={{padding:28,display:"flex",flexDirection:"column",gap:20,alignItems:"center",overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+        <ErrBox msg={err}/>
+        {!sc&&!loading&&!err&&(
+          <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:16,marginTop:50}}>
+            <div style={{fontFamily:"'Playfair Display',serif",fontSize:28,color:"#c9a84c",textAlign:"center"}}>Entrenamiento GTO</div>
+            <div style={{fontSize:13,color:"#8a9e8a",textAlign:"center",maxWidth:340,lineHeight:1.75}}>Genera un escenario aleatorio, elige tu acción y recibe análisis GTO con frecuencias y diferencias de EV.</div>
+            <button onClick={load} style={{padding:"13px 34px",borderRadius:8,background:"linear-gradient(135deg,#c9a84c,#e8c96b)",color:"#0a1a0c",border:"none",cursor:"pointer",fontSize:14,fontWeight:800,letterSpacing:1,textTransform:"uppercase",fontFamily:"sans-serif"}}>Generar Escenario ♠</button>
+          </div>
+        )}
+        {loading&&<div style={{marginTop:80}}><Spin text="Generando escenario..."/></div>}
+        {sc&&!loading&&(
+          <>
+            <PokerTable sc={sc}/>
+            <div style={{background:"#0c1e10",border:"1px solid rgba(201,168,76,.22)",borderRadius:10,padding:"16px 20px",width:"100%",maxWidth:510}}>
+              <div style={{fontSize:9,letterSpacing:3,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:6}}>SITUACIÓN</div>
+              <div style={{fontSize:13,color:"#f0ead6",lineHeight:1.75,marginBottom:12}}>{sc.scenario}</div>
+              <div style={{display:"flex",gap:18,flexWrap:"wrap"}}>
+                {[["POS",sc.position],["STREET",sc.street?.toUpperCase()],["BOTE",`${sc.pot} BB`],["STACK",`${sc.heroStack} BB`],...(sc.toCall>0?[["CALL",`${sc.toCall} BB`]]:[])].map(([l,v])=>(
+                  <div key={l}><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>{l}</div><div style={{fontSize:14,fontWeight:700,color:"#c9a84c",fontFamily:"monospace"}}>{v}</div></div>
+                ))}
+              </div>
+            </div>
+            {!ev&&(
+              <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:11}}>
+                <div style={{fontSize:10,letterSpacing:3,color:"#8a9e8a",textTransform:"uppercase",fontFamily:"monospace"}}>TU ACCIÓN</div>
+                <div style={{display:"flex",gap:8,flexWrap:"wrap",justifyContent:"center"}}>
+                  {sc.availableActions?.map(a=>{
+                    const col=/fold/i.test(a)?"#e74c3c":/call|check/i.test(a)?"#4caf7d":"#c9a84c";
+                    return <button key={a} onClick={()=>act(a)} disabled={evLoading} style={{padding:"11px 20px",borderRadius:7,background:`${col}16`,border:`1px solid ${col}44`,color:col,cursor:"pointer",fontSize:13,fontWeight:700,fontFamily:"sans-serif",opacity:evLoading?.5:1,transition:"all .15s"}}>{a}</button>;
+                  })}
+                </div>
+                {evLoading&&<Spin text="Evaluando..."/>}
+              </div>
+            )}
+            {ev&&<div style={{display:"flex",gap:8}}><button onClick={load} style={{padding:"12px 24px",borderRadius:7,background:"linear-gradient(135deg,#c9a84c,#e8c96b)",color:"#0a1a0c",border:"none",cursor:"pointer",fontSize:13,fontWeight:800,fontFamily:"sans-serif"}}>Siguiente Mano →</button><button onClick={()=>setEv(null)} style={{padding:"12px 18px",borderRadius:7,background:"rgba(255,255,255,.05)",border:"1px solid rgba(201,168,76,.2)",color:"#8a9e8a",cursor:"pointer",fontSize:12,fontFamily:"sans-serif"}}>Reintentar</button></div>}
+          </>
+        )}
+      </div>
+      {sidebar}
+    </div>
+  );
+}
+
+// ── HAND REVIEW MODE ──────────────────────────────────────────────────
+const SYS_REV=`You are an elite poker coach. Respond ONLY with valid JSON, no markdown:
+{"handSummary":{"heroCards":["Ah","Kd"],"board":["Jh","7c","2d","Ks","3h"],"position":"BTN","villain":"BB","result":"+45 BB","overallGrade":"B+","stackDepth":"100 BB"},"decisions":[{"street":"preflop","situation":"En español","heroAction":"Raise 3BB","grade":"A","analysis":"Análisis GTO en español 2-3 oraciones","gtoFrequencies":{"Raise 3BB":70,"Fold":30},"keyInsight":"Lección clave en español","pot":1.5}],"overallFeedback":"Evaluación general en español","leaks":["Fuga 1 en español"],"strengths":["Fortaleza 1 en español"]}`;
+const EXAMPLE_HAND=`PokerStars - NL Hold'em $1/$2\n\nSeat 1: Villain (BB) - $200\nSeat 2: Hero (BTN) - $195\n\nPre-Flop: Hero dealt [Ah Kd]\nVillain posts BB $2\nHero raises to $6\nVillain calls\n\nFlop: [Jh 7c 2d] Pot: $13\nVillain checks\nHero bets $9\nVillain calls\n\nTurn: [Ks] Pot: $31\nVillain checks\nHero bets $22\nVillain calls\n\nRiver: [3h] Pot: $75\nVillain checks\nHero bets $55\nVillain folds\n\nHero wins $75`;
+
+function HandReviewMode() {
+  const [text,setText]=useState("");
+  const [loading,setLoading]=useState(false);
+  const [analysis,setAnalysis]=useState(null);
+  const [sel,setSel]=useState(null);
+  const [err,setErr]=useState(null);
+
+  const analyze=useCallback(async()=>{
+    if(!text.trim())return;
+    setLoading(true);setErr(null);setAnalysis(null);setSel(null);
+    try{const t=await callClaude(SYS_REV,`Analiza esta mano:\n\n${text}`,1600);const p=JSON.parse(t);setAnalysis(p);if(p.decisions?.length>0)setSel(0);}
+    catch(e){setErr("Error analizando: "+e.message);}
+    finally{setLoading(false);}
+  },[text]);
+
+  const d=analysis?.decisions?.[sel];
+  const stC={preflop:"#a78bfa",flop:"#4caf7d",turn:"#c9a84c",river:"#e74c3c"};
+
+  const sidebar=(
+    <div style={{background:"#0b1a0e",borderLeft:"1px solid rgba(201,168,76,.18)",padding:"24px 20px",display:"flex",flexDirection:"column",gap:14,overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+      <div style={{fontFamily:"'Playfair Display',serif",fontSize:18,color:"#c9a84c",paddingBottom:13,borderBottom:"1px solid rgba(201,168,76,.18)"}}>Análisis Detallado</div>
+      {!d&&<div style={{color:"#8a9e8a",fontSize:12,lineHeight:1.75,textAlign:"center",padding:"36px 8px"}}>Sube una mano y selecciona una decisión para ver el análisis GTO.</div>}
+      {d&&(
+        <div style={{display:"flex",flexDirection:"column",gap:13}}>
+          <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:8,textAlign:"center"}}>
+            <GBadge grade={d.grade} size={60}/>
+            <div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",justifyContent:"center"}}>
+              <span style={{padding:"2px 8px",borderRadius:10,fontSize:9,fontWeight:700,letterSpacing:2,textTransform:"uppercase",fontFamily:"monospace",background:`${stC[d.street?.toLowerCase()]||"#8a9e8a"}18`,color:stC[d.street?.toLowerCase()]||"#8a9e8a",border:`1px solid ${stC[d.street?.toLowerCase()]||"#8a9e8a"}44`}}>{d.street}</span>
+              <span style={{fontSize:13,fontWeight:700,color:"#f0ead6"}}>{d.heroAction}</span>
+            </div>
+            <div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.75}}>{d.analysis}</div>
+          </div>
+          {d.gtoFrequencies&&<div style={{background:"rgba(0,0,0,.2)",borderRadius:8,padding:13}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:9}}>FRECUENCIAS GTO</div>{Object.entries(d.gtoFrequencies).map(([a,p])=><FBar key={a} action={a} pct={p}/>)}</div>}
+          {d.keyInsight&&<div style={{background:"rgba(201,168,76,.05)",border:"1px solid rgba(201,168,76,.2)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(201,168,76,.6)",fontFamily:"monospace",marginBottom:4}}>LECCIÓN CLAVE</div><div style={{fontSize:11,color:"#f0ead6",lineHeight:1.75}}>{d.keyInsight}</div></div>}
+          {analysis?.overallFeedback&&<div style={{background:"rgba(255,255,255,.03)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:4}}>EVALUACIÓN GLOBAL</div><div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.75}}>{analysis.overallFeedback}</div></div>}
+          {analysis?.leaks?.length>0&&<div><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(231,76,60,.7)",fontFamily:"monospace",marginBottom:6}}>FUGAS</div>{analysis.leaks.map((l,i)=><div key={i} style={{fontSize:11,color:"#e07070",lineHeight:1.65,marginBottom:5,paddingLeft:9,borderLeft:"2px solid rgba(231,76,60,.3)"}}>{l}</div>)}</div>}
+          {analysis?.strengths?.length>0&&<div><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(76,175,125,.7)",fontFamily:"monospace",marginBottom:6}}>FORTALEZAS</div>{analysis.strengths.map((s,i)=><div key={i} style={{fontSize:11,color:"#7ecfaa",lineHeight:1.65,marginBottom:5,paddingLeft:9,borderLeft:"2px solid rgba(76,175,125,.3)"}}>{s}</div>)}</div>}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div style={{display:"grid",gridTemplateColumns:"1fr 330px",minHeight:"calc(100vh - 108px)"}}>
+      <div style={{padding:"22px 28px",display:"flex",flexDirection:"column",gap:16,overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+        <div style={{background:"#0c1e10",border:"1px solid rgba(201,168,76,.22)",borderRadius:10,padding:"18px 22px"}}>
+          <div style={{fontFamily:"'Playfair Display',serif",fontSize:18,color:"#f0ead6",marginBottom:6}}>Revisar Mano</div>
+          <div style={{fontSize:12,color:"#8a9e8a",marginBottom:12,lineHeight:1.65}}>Pega el historial (PokerStars, GGPoker, etc.) o describe la mano. La IA analizará cada decisión calle por calle.</div>
+          <textarea value={text} onChange={e=>setText(e.target.value)} placeholder={EXAMPLE_HAND} style={{width:"100%",background:"rgba(0,0,0,.3)",border:"1px solid rgba(201,168,76,.2)",borderRadius:7,padding:12,color:"#f0ead6",fontFamily:"monospace",fontSize:11,resize:"vertical",minHeight:185,lineHeight:1.6,outline:"none"}}/>
+          <div style={{display:"flex",gap:8,marginTop:10}}>
+            <button onClick={analyze} disabled={!text.trim()||loading} style={{padding:"11px 24px",borderRadius:7,background:text.trim()?"linear-gradient(135deg,#c9a84c,#e8c96b)":"rgba(201,168,76,.2)",color:"#0a1a0c",border:"none",cursor:text.trim()&&!loading?"pointer":"not-allowed",fontSize:12,fontWeight:800,letterSpacing:1,fontFamily:"sans-serif",opacity:loading?.7:1}}>{loading?"Analizando...":"Analizar Mano ♠"}</button>
+            <button onClick={()=>setText(EXAMPLE_HAND)} style={{padding:"11px 16px",borderRadius:7,background:"rgba(255,255,255,.05)",border:"1px solid rgba(201,168,76,.2)",color:"#8a9e8a",cursor:"pointer",fontSize:12,fontFamily:"sans-serif"}}>Ejemplo</button>
+          </div>
+          {loading&&<div style={{marginTop:10}}><Spin text="Analizando mano con IA..."/></div>}
+        </div>
+        <ErrBox msg={err}/>
+        {analysis&&(
+          <>
+            <div style={{background:"#0c1e10",border:"1px solid rgba(201,168,76,.22)",borderRadius:10,padding:"16px 20px"}}>
+              <div style={{fontFamily:"'Playfair Display',serif",fontSize:14,color:"#c9a84c",marginBottom:10}}>Resumen</div>
+              <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:10}}>{analysis.handSummary?.heroCards?.map((c,i)=><PCard key={i} card={c} sz="md"/>)}{analysis.handSummary?.board?.length>0&&<><div style={{width:1,height:54,background:"rgba(201,168,76,.2)",margin:"0 3px"}}/>{analysis.handSummary.board.map((c,i)=><PCard key={i} card={c} sz="sm"/>)}</>}</div>
+              <div style={{display:"flex",gap:18,flexWrap:"wrap"}}>{[["POS",analysis.handSummary?.position],["STACK",analysis.handSummary?.stackDepth],["RESULTADO",analysis.handSummary?.result],["NOTA",analysis.handSummary?.overallGrade]].filter(([,v])=>v).map(([l,v])=><div key={l}><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>{l}</div><div style={{fontSize:14,fontWeight:700,color:"#c9a84c",fontFamily:"monospace"}}>{v}</div></div>)}</div>
+            </div>
+            <div>
+              <div style={{fontSize:10,letterSpacing:3,textTransform:"uppercase",color:"#8a9e8a",marginBottom:9,fontFamily:"monospace"}}>DECISIONES · {analysis.decisions?.length}</div>
+              <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                {analysis.decisions?.map((dec,i)=>{
+                  const sc=stC[dec.street?.toLowerCase()]||"#8a9e8a";
+                  return <div key={i} onClick={()=>setSel(i)} style={{background:sel===i?"rgba(201,168,76,.07)":"#0c1e10",border:`1px solid ${sel===i?"rgba(201,168,76,.45)":"rgba(201,168,76,.18)"}`,borderRadius:9,padding:"12px 16px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",transition:"all .15s"}}>
+                    <div><div style={{display:"flex",alignItems:"center",gap:6,marginBottom:3}}><span style={{padding:"1px 7px",borderRadius:9,fontSize:8,fontWeight:700,letterSpacing:2,textTransform:"uppercase",fontFamily:"monospace",background:`${sc}18`,color:sc,border:`1px solid ${sc}44`}}>{dec.street}</span>{dec.pot&&<span style={{fontSize:10,color:"#8a9e8a",fontFamily:"monospace"}}>Bote: {dec.pot} BB</span>}</div><div style={{fontSize:13,fontWeight:700,color:"#f0ead6"}}>{dec.heroAction}</div><div style={{fontSize:11,color:"#8a9e8a",marginTop:2,lineHeight:1.4}}>{dec.situation}</div></div>
+                    <GBadge grade={dec.grade} size={36}/>
+                  </div>;
+                })}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+      {sidebar}
+    </div>
+  );
+}
+
+// ── GTO RANGES MODE ───────────────────────────────────────────────────
+const SYS_RANGE=`You are a GTO poker expert. Respond ONLY in valid JSON, no markdown:
+{"verdict":"Una oración veredicto en español","why":"Por qué esta mano entra/sale del rango en esta posición, razonamiento GTO 2-3 oraciones en español","postflop":"Cómo juega postflop y por qué importa para el rango, 1-2 oraciones en español","combos":"Número de combos y su peso relativo en el rango, 1 oración en español","tip":"Un consejo práctico para jugar esta mano desde esta posición en español"}`;
+
+function RangesMode() {
+  const [mode,setMode]=useState("rfi");
+  const [rfiPos,setRfiPos]=useState("BTN");
+  const [bbScen,setBbScen]=useState("vs BTN");
+  const [hover,setHover]=useState(null);
+  const [selected,setSelected]=useState(null);
+  const [aiData,setAiData]=useState(null);
+  const [aiLoading,setAiLoading]=useState(false);
+  const [aiErr,setAiErr]=useState(null);
+
+  const getCell=(row,col)=>{
+    const h=handStr(row,col);
+    if(mode==="rfi") return {hand:h,freq:RFI[rfiPos]?.[h]||0,type:"rfi"};
+    const d=BB_DEF[bbScen]?.[h]||{c:0,r:0};
+    return {hand:h,call:d.c||0,raise:d.r||0,fold:100-(d.c||0)-(d.r||0),type:"bb"};
+  };
+  const getCellBg=(row,col)=>{const c=getCell(row,col);return c.type==="rfi"?rfiColor(c.freq):bbColor(c.call,c.raise);};
+
+  const totalCombos=()=>{let n=0;for(let i=0;i<13;i++)for(let j=0;j<13;j++){const c=getCell(i,j);n+=c.type==="rfi"?combos(c.hand)*(c.freq/100):combos(c.hand)*((c.call+c.raise)/100);}return Math.round(n);};
+
+  const analyze=async(cell)=>{
+    setAiData(null);setAiErr(null);setAiLoading(true);
+    try{
+      const ctx=cell.type==="rfi"
+        ?`Mano: ${cell.hand}\nPosición: ${rfiPos} RFI (Raise First In)\nFrecuencia apertura: ${cell.freq}%\nContexto: rango de apertura preflop 6-max NL100`
+        :`Mano: ${cell.hand}\nEscenario: BB defendiendo ${bbScen}\n3-bet: ${cell.raise}% | Call: ${cell.call}% | Fold: ${cell.fold}%\nContexto: defensa BB preflop 6-max NL100`;
+      const t=await callClaude(SYS_RANGE,ctx,900);
+      setAiData(JSON.parse(t));
+    }catch(e){setAiErr("Error: "+e.message);}
+    finally{setAiLoading(false);}
+  };
+
+  const handleClick=(row,col)=>{const cell=getCell(row,col);setSelected({row,col,cell});analyze(cell);};
+  const tc=totalCombos(),pct=(tc/1326*100).toFixed(1);
+  const C=34;
+
+  return (
+    <div style={{display:"grid",gridTemplateColumns:"1fr 350px",minHeight:"calc(100vh - 108px)"}}>
+      <div style={{padding:"20px 24px",display:"flex",flexDirection:"column",gap:13,overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+        {/* Mode buttons */}
+        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+          {[["rfi","RFI — Apertura","rgba(201,168,76,.18)","rgba(201,168,76,.5)","#c9a84c"],["bb","BB Defensa","rgba(76,175,125,.18)","rgba(76,175,125,.5)","#4caf7d"]].map(([id,label,bg,bd,col])=>(
+            <button key={id} onClick={()=>{setMode(id);setSelected(null);setAiData(null);}} style={{padding:"7px 16px",borderRadius:7,background:mode===id?bg:"rgba(255,255,255,.04)",border:`1px solid ${mode===id?bd:"rgba(255,255,255,.1)"}`,color:mode===id?col:"#8a9e8a",cursor:"pointer",fontSize:10,fontWeight:700,letterSpacing:1,fontFamily:"monospace"}}>{label}</button>
+          ))}
+          <div style={{flex:1}}/>
+          <span style={{fontSize:11,fontFamily:"monospace",color:"#8a9e8a"}}><span style={{color:"#c9a84c"}}>{tc}</span> combos · <span style={{color:"#c9a84c"}}>{pct}%</span></span>
+        </div>
+        {/* Position selector */}
+        <div style={{display:"flex",gap:5}}>
+          {mode==="rfi"
+            ?["UTG","HJ","CO","BTN","SB"].map(p=><button key={p} onClick={()=>{setRfiPos(p);setSelected(null);setAiData(null);}} style={{padding:"5px 13px",borderRadius:6,background:rfiPos===p?"rgba(201,168,76,.2)":"rgba(255,255,255,.04)",border:`1px solid ${rfiPos===p?"rgba(201,168,76,.48)":"rgba(255,255,255,.08)"}`,color:rfiPos===p?"#c9a84c":"#8a9e8a",cursor:"pointer",fontSize:10,fontWeight:700,letterSpacing:1,fontFamily:"monospace"}}>{p}</button>)
+            :["vs BTN","vs CO"].map(s=><button key={s} onClick={()=>{setBbScen(s);setSelected(null);setAiData(null);}} style={{padding:"5px 13px",borderRadius:6,background:bbScen===s?"rgba(76,175,125,.2)":"rgba(255,255,255,.04)",border:`1px solid ${bbScen===s?"rgba(76,175,125,.48)":"rgba(255,255,255,.08)"}`,color:bbScen===s?"#4caf7d":"#8a9e8a",cursor:"pointer",fontSize:10,fontWeight:700,letterSpacing:1,fontFamily:"monospace"}}>{s}</button>)
+          }
+        </div>
+        {/* Grid */}
+        <div style={{userSelect:"none"}}>
+          <div style={{display:"flex",marginBottom:1}}>
+            <div style={{width:C}}/>
+            {RANKS.map(r=><div key={r} style={{width:C,textAlign:"center",fontSize:9,color:"rgba(240,234,214,.4)",fontFamily:"monospace",fontWeight:700}}>{r}</div>)}
+          </div>
+          {RANKS.map((_,row)=>(
+            <div key={row} style={{display:"flex",marginBottom:1}}>
+              <div style={{width:C,fontSize:9,color:"rgba(240,234,214,.4)",fontFamily:"monospace",fontWeight:700,display:"flex",alignItems:"center",justifyContent:"center"}}>{RANKS[row]}</div>
+              {RANKS.map((__,col)=>{
+                const h=handStr(row,col);
+                const bg=getCellBg(row,col);
+                const isHov=hover?.row===row&&hover?.col===col;
+                const isSel=selected?.row===row&&selected?.col===col;
+                const isPair=row===col,isSuit=row<col;
+                const label=isPair?h:isSuit?`${RANKS[row]}${RANKS[col]}s`:`${RANKS[col]}${RANKS[row]}o`;
+                return (
+                  <div key={col}
+                    onMouseEnter={()=>setHover({row,col,hand:h,cell:getCell(row,col)})}
+                    onMouseLeave={()=>setHover(null)}
+                    onClick={()=>handleClick(row,col)}
+                    style={{width:C-1,height:C-1,margin:"0 1px 0 0",borderRadius:2,background:bg,border:isSel?"1.5px solid rgba(255,255,255,.65)":isHov?"1px solid rgba(255,255,255,.3)":"1px solid transparent",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",filter:isHov?"brightness(1.3)":"none",transition:"filter .1s"}}>
+                    <span style={{fontSize:7.5,fontFamily:"monospace",fontWeight:700,color:isPair?"#f0ead6":isSuit?"#a8d5be":"#d5c8a8",lineHeight:1,textAlign:"center",opacity:.9}}>{label}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        {/* Hover tooltip */}
+        {hover&&(
+          <div style={{background:"#0c1e10",border:"1px solid rgba(201,168,76,.25)",borderRadius:8,padding:"10px 14px"}}>
+            <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+              <span style={{fontSize:16,fontWeight:800,color:"#c9a84c",fontFamily:"monospace"}}>{hover.hand}</span>
+              <span style={{fontSize:10,color:"#8a9e8a",fontFamily:"monospace"}}>{combos(hover.hand)} combos</span>
+              {hover.cell.type==="rfi"
+                ?<span style={{fontSize:11,fontWeight:700,fontFamily:"monospace",color:"#4caf7d"}}>Open: {hover.cell.freq}% · Fold: {100-hover.cell.freq}%</span>
+                :<><span style={{fontSize:11,fontFamily:"monospace",color:"#4caf7d"}}>3-bet: {hover.cell.raise}%</span><span style={{fontSize:11,fontFamily:"monospace",color:"#60a5fa"}}>Call: {hover.cell.call}%</span><span style={{fontSize:11,fontFamily:"monospace",color:"#8a9e8a"}}>Fold: {hover.cell.fold}%</span></>
+              }
+              <span style={{fontSize:10,color:"rgba(201,168,76,.5)"}}>· click para análisis IA</span>
+            </div>
+          </div>
+        )}
+        {/* Legend */}
+        <div style={{display:"flex",gap:14,flexWrap:"wrap"}}>
+          {mode==="rfi"
+            ?[[100,"100%"],[70,"70%"],[50,"50%"],[30,"30%"],[10,"10%"],[0,"Fold"]].map(([f,l])=><div key={l} style={{display:"flex",alignItems:"center",gap:5}}><div style={{width:11,height:11,borderRadius:2,background:rfiColor(f),border:"1px solid rgba(255,255,255,.1)"}}/><span style={{fontSize:9,color:"#8a9e8a",fontFamily:"monospace"}}>{l}</span></div>)
+            :[[0,80,"3-bet"],[0,30,"3-bet mix"],[70,0,"Call"],[30,0,"Call mix"],[0,0,"Fold"]].map(([c,r,l])=><div key={l} style={{display:"flex",alignItems:"center",gap:5}}><div style={{width:11,height:11,borderRadius:2,background:bbColor(c,r),border:"1px solid rgba(255,255,255,.1)"}}/><span style={{fontSize:9,color:"#8a9e8a",fontFamily:"monospace"}}>{l}</span></div>)
+          }
+        </div>
+      </div>
+      {/* Analysis panel */}
+      <div style={{background:"#0b1a0e",borderLeft:"1px solid rgba(201,168,76,.18)",padding:"24px 20px",display:"flex",flexDirection:"column",gap:14,overflowY:"auto",maxHeight:"calc(100vh - 108px)"}}>
+        <div style={{fontFamily:"'Playfair Display',serif",fontSize:18,color:"#c9a84c",paddingBottom:13,borderBottom:"1px solid rgba(201,168,76,.18)"}}>
+          {mode==="rfi"?`Rango RFI — ${rfiPos}`:`BB Defensa — ${bbScen}`}
+        </div>
+        {!selected&&<div style={{color:"#8a9e8a",fontSize:12,lineHeight:1.75,textAlign:"center",padding:"36px 8px"}}>Haz clic en cualquier mano del grid para ver el análisis GTO detallado de por qué está o no en el rango.</div>}
+        {selected&&(
+          <div style={{display:"flex",flexDirection:"column",gap:13}}>
+            <div style={{background:"rgba(0,0,0,.2)",borderRadius:8,padding:"13px 15px"}}>
+              <div style={{display:"flex",gap:10,alignItems:"baseline",marginBottom:10}}><span style={{fontSize:22,fontWeight:800,color:"#c9a84c",fontFamily:"monospace"}}>{selected.cell.hand}</span><span style={{fontSize:10,color:"#8a9e8a",fontFamily:"monospace"}}>{combos(selected.cell.hand)} combos</span></div>
+              {selected.cell.type==="rfi"?(
+                <div style={{display:"flex",gap:16,marginBottom:10}}><div><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>APERTURA</div><div style={{fontSize:20,fontWeight:800,color:"#4caf7d",fontFamily:"monospace"}}>{selected.cell.freq}%</div></div><div><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>FOLD</div><div style={{fontSize:20,fontWeight:800,color:"#8a9e8a",fontFamily:"monospace"}}>{100-selected.cell.freq}%</div></div></div>
+              ):(
+                <div style={{display:"flex",gap:12,marginBottom:10}}><div><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>3-BET</div><div style={{fontSize:18,fontWeight:800,color:"#4caf7d",fontFamily:"monospace"}}>{selected.cell.raise}%</div></div><div><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>CALL</div><div style={{fontSize:18,fontWeight:800,color:"#60a5fa",fontFamily:"monospace"}}>{selected.cell.call}%</div></div><div><div style={{fontSize:9,letterSpacing:2,color:"#8a9e8a",fontFamily:"monospace"}}>FOLD</div><div style={{fontSize:18,fontWeight:800,color:"#8a9e8a",fontFamily:"monospace"}}>{selected.cell.fold}%</div></div></div>
+              )}
+              {selected.cell.type==="rfi"?<><FBar action="Abrir" pct={selected.cell.freq}/><FBar action="Fold" pct={100-selected.cell.freq}/></>:<><FBar action="3-Bet" pct={selected.cell.raise}/><FBar action="Call" pct={selected.cell.call}/><FBar action="Fold" pct={selected.cell.fold}/></>}
+            </div>
+            {aiLoading&&<Spin text="Consultando IA..."/>}
+            <ErrBox msg={aiErr}/>
+            {aiData&&(
+              <>
+                <div style={{background:"rgba(201,168,76,.05)",border:"1px solid rgba(201,168,76,.2)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:13,fontWeight:700,color:"#f0ead6",marginBottom:7}}>{aiData.verdict}</div><div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.75}}>{aiData.why}</div></div>
+                {aiData.postflop&&<div style={{background:"rgba(96,165,250,.05)",border:"1px solid rgba(96,165,250,.2)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(96,165,250,.6)",fontFamily:"monospace",marginBottom:5}}>CONSIDERACIONES POSTFLOP</div><div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.75}}>{aiData.postflop}</div></div>}
+                {aiData.combos&&<div style={{background:"rgba(255,255,255,.03)",borderRadius:6,padding:"10px 13px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"#8a9e8a",fontFamily:"monospace",marginBottom:4}}>COMBOS</div><div style={{fontSize:11,color:"#8a9e8a",lineHeight:1.7}}>{aiData.combos}</div></div>}
+                {aiData.tip&&<div style={{background:"rgba(76,175,125,.05)",border:"1px solid rgba(76,175,125,.2)",borderRadius:6,padding:"12px 14px"}}><div style={{fontSize:9,letterSpacing:2,textTransform:"uppercase",color:"rgba(76,175,125,.6)",fontFamily:"monospace",marginBottom:5}}>CONSEJO PRÁCTICO</div><div style={{fontSize:11,color:"#f0ead6",lineHeight:1.75}}>{aiData.tip}</div></div>}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── APP SHELL ─────────────────────────────────────────────────────────
+function App() {
+  const [tab,setTab]=useState("training");
+  return (
+    <div style={{minHeight:"100vh",background:"#080f0a",fontFamily:"'Lato',sans-serif",color:"#f0ead6"}}>
+      <style>{`@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700&family=Lato:wght@300;400;700;800&display=swap');*{box-sizing:border-box;margin:0;padding:0;}@keyframes spin{to{transform:rotate(360deg)}}::-webkit-scrollbar{width:4px}::-webkit-scrollbar-track{background:rgba(0,0,0,.15)}::-webkit-scrollbar-thumb{background:rgba(201,168,76,.3);border-radius:2px}button:hover:not(:disabled){filter:brightness(1.12)}`}</style>
+      <div style={{padding:"14px 28px",background:"linear-gradient(to right,#050c07,#0e1e11,#050c07)",borderBottom:"1px solid rgba(201,168,76,.18)",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+        <div>
+          <div style={{fontFamily:"'Playfair Display',serif",fontSize:22,fontWeight:700,background:"linear-gradient(135deg,#c9a84c,#e8c96b,#c9a84c)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent",backgroundClip:"text",letterSpacing:2}}>♠ POKER TRAINER</div>
+          <div style={{fontSize:9,color:"#8a9e8a",letterSpacing:4,textTransform:"uppercase",fontFamily:"monospace"}}>GTO Training System · Powered by Claude AI</div>
+        </div>
+        <div style={{fontSize:10,color:"#8a9e8a",textAlign:"right",fontFamily:"monospace",lineHeight:1.7}}>No Limit Hold'em<br/><span style={{color:"#c9a84c"}}>6-max · GTO Solver</span></div>
+      </div>
+      <div style={{display:"flex",padding:"0 28px",background:"#0c1e10",borderBottom:"1px solid rgba(201,168,76,.18)"}}>
+        {[["training","🎯 Entrenamiento"],["review","🔍 Revisar Mano"],["ranges","♟ Rangos GTO"]].map(([id,label])=>(
+          <div key={id} onClick={()=>setTab(id)} style={{padding:"13px 24px",cursor:"pointer",fontSize:10,fontWeight:700,letterSpacing:2,textTransform:"uppercase",fontFamily:"monospace",color:tab===id?"#c9a84c":"#8a9e8a",borderBottom:`2px solid ${tab===id?"#c9a84c":"transparent"}`,transition:"all .18s"}}>{label}</div>
+        ))}
+      </div>
+      {tab==="training"&&<TrainingMode/>}
+      {tab==="review"&&<HandReviewMode/>}
+      {tab==="ranges"&&<RangesMode/>}
+    </div>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+</script>
+</body>
+</html>
